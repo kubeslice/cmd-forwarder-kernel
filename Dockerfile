@@ -1,4 +1,4 @@
-FROM golang:1.22.5 as go
+FROM golang:1.26.12 as go
 ENV GO111MODULE=on
 ENV CGO_ENABLED=0
 ENV GOBIN=/bin
@@ -15,7 +15,8 @@ COPY . .
 RUN go env -w GOPRIVATE=github.com/kubeslice && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} GO111MODULE=on go build -mod=vendor -a -o /bin/kernel-forwarder .
 
-FROM alpine:3.20.1 as runtime
+FROM alpine:3.24 as runtime
+RUN apk upgrade --no-cache
 COPY --from=build /bin/kernel-forwarder /bin/kernel-forwarder
 
 ENTRYPOINT ["/bin/kernel-forwarder"]
