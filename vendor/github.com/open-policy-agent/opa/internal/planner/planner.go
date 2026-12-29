@@ -6,15 +6,17 @@
 package planner
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
+	"strings"
 
-	"github.com/open-policy-agent/opa/ast"
-	"github.com/open-policy-agent/opa/ast/location"
 	"github.com/open-policy-agent/opa/internal/debug"
-	"github.com/open-policy-agent/opa/internal/ir"
+	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/ast/location"
+	"github.com/open-policy-agent/opa/v1/ir"
 )
 
 // QuerySet represents the input to the planner.
@@ -25,6 +27,8 @@ type QuerySet struct {
 }
 
 type planiter func() error
+type planLocalIter func(ir.Local) error
+type stmtFactory func(ir.Local) ir.Stmt
 
 // Planner implements a query planner for Rego queries.
 type Planner struct {
@@ -45,14 +49,20 @@ type Planner struct {
 	lnext   ir.Local                // next variable to use
 	loc     *location.Location      // location currently "being planned"
 	debug   debug.Debug             // debug information produced during planning
+
+	allRules     map[*ast.Rule]bool // all rules parsed from input modules, used to track unplanned rules for additional reporting (e.g. coverage)
+	plannedRules map[*ast.Rule]bool
+	planning     map[string]struct{} // ground path prefixes currently being planned
+
+	unplannedRules bool // whether to populate policy.UnplannedRules
 }
 
 // debugf prepends the planner location. We're passing callstack depth 2 because
 // it should still log the file location of p.debugf.
-func (p *Planner) debugf(format string, args ...interface{}) {
+func (p *Planner) debugf(format string, args ...any) {
 	var msg string
 	if p.loc != nil {
-		msg = fmt.Sprintf("%s: "+format, append([]interface{}{p.loc}, args...)...)
+		msg = fmt.Sprintf("%s: "+format, append([]any{p.loc}, args...)...)
 	} else {
 		msg = fmt.Sprintf(format, args...)
 	}
@@ -79,6 +89,10 @@ func New() *Planner {
 		funcs: newFuncstack(),
 		mocks: newFunctionMocksStack(),
 		debug: debug.Discard(),
+
+		allRules:     map[*ast.Rule]bool{},
+		plannedRules: map[*ast.Rule]bool{},
+		planning:     map[string]struct{}{},
 	}
 }
 
@@ -111,26 +125,51 @@ func (p *Planner) WithDebug(sink io.Writer) *Planner {
 	return p
 }
 
+// WithUnplannedRules controls whether the resulting policy includes the
+// list of rules that were parsed but never planned (i.e. not reachable
+// from any entrypoint). Disabled by default.
+func (p *Planner) WithUnplannedRules(yes bool) *Planner {
+	p.unplannedRules = yes
+	return p
+}
+
 // Plan returns a IR plan for the policy query.
 func (p *Planner) Plan() (*ir.Policy, error) {
-
-	if err := p.buildFunctrie(); err != nil {
-		return nil, err
-	}
+	p.buildFunctrie()
 
 	if err := p.planQueries(); err != nil {
 		return nil, err
 	}
 
-	if err := p.planExterns(); err != nil {
-		return nil, err
+	p.planExterns()
+
+	if p.unplannedRules {
+		p.buildUnplannedRules()
 	}
 
 	return p.policy, nil
 }
 
-func (p *Planner) buildFunctrie() error {
+// buildUnplannedRules populates policy.UnplannedRules with the rules that
+// were parsed but never planned (i.e. not reachable from any entrypoint),
+// for coverage reporting purposes.
+func (p *Planner) buildUnplannedRules() {
+	for rule := range p.allRules {
+		if p.plannedRules[rule] {
+			continue
+		}
+		p.policy.UnplannedRules = append(p.policy.UnplannedRules, &ir.UnplannedRule{
+			Path:     rule.Ref().String(),
+			Location: p.newLocation(rule.Loc()),
+		})
+	}
 
+	slices.SortFunc(p.policy.UnplannedRules, func(a, b *ir.UnplannedRule) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+}
+
+func (p *Planner) buildFunctrie() {
 	for _, module := range p.modules {
 
 		// Create functrie node for empty packages so that extent queries return
@@ -147,27 +186,83 @@ func (p *Planner) buildFunctrie() error {
 		}
 
 		for _, rule := range module.Rules {
-			val := p.rules.LookupOrInsert(rule.Path())
+			p.allRules[rule] = true
+
+			r := rule.Ref().StringPrefix()
+			val := p.rules.LookupOrInsert(r)
+
+			val.rules = val.DescendantRules()
 			val.rules = append(val.rules, rule)
+			val.children = nil
 		}
 	}
-
-	return nil
 }
 
 func (p *Planner) planRules(rules []*ast.Rule) (string, error) {
-
-	pathRef := rules[0].Path()
-	path := pathRef.String()
-
-	var pathPieces []string
-	for i := 1; /* skip `data` */ i < len(pathRef); i++ {
-		pathPieces = append(pathPieces, string(pathRef[i].Value.(ast.String)))
+	for _, rule := range rules {
+		p.plannedRules[rule] = true
 	}
 
+	// We sort rules, first by ref length, and then using the
+	// Ref.Compare method to break ties. This yields a stable
+	// sorting order for the slice of rules to be planned.
+	slices.SortFunc(rules, func(a, b *ast.Rule) int {
+		aRef, bRef := a.Ref(), b.Ref()
+		if c := cmp.Compare(len(aRef), len(bRef)); c != 0 {
+			return -c
+		}
+		return aRef.Compare(bRef)
+	})
+
+	// We know the rules that are closer to the root (shorter static path) are ordered first.
+	pathRef := rules[0].Ref()
+
+	// figure out what our rules' collective name/path is:
+	// if we're planning both p.q.r and p.q[s], we'll name
+	// the function p.q (for the mapping table)
+	pieces := len(pathRef)
+	for i := range rules {
+		r := rules[i].Ref()
+		for j, t := range r {
+			if _, ok := t.Value.(ast.String); !ok && j > 0 && j < pieces {
+				pieces = j
+			}
+		}
+	}
+	// control if p.a = 1 is to return 1 directly; or insert 1 under key "a" into an object
+	buildObject := pieces != len(pathRef)
+
+	var pathPieces []string
+	for i := 1; /* skip `data` */ i < pieces; i++ {
+		switch q := pathRef[i].Value.(type) {
+		case ast.String:
+			pathPieces = append(pathPieces, string(q))
+		default:
+			panic("impossible")
+		}
+	}
+
+	path := pathRef[:pieces].String()
 	if funcName, ok := p.funcs.Get(path); ok {
 		return funcName, nil
 	}
+
+	// One function is planned per ground path prefix, so rules whose refs only
+	// differ past a variable share a function. A reference from one of those
+	// rule bodies back into the same prefix is not recursion the compiler would
+	// reject, but the planner has no way to evaluate part of a function that is
+	// still being planned. The generation is left out of the key on purpose: a
+	// 'with' statement that shadows planned functions bumps it, and keying on
+	// it would let the same prefix re-enter planning forever.
+	if _, ok := p.planning[path]; ok {
+		err := fmt.Errorf("reference to %v is not supported: rules sharing that path prefix are planned as a single function", path)
+		if p.loc != nil {
+			return "", fmt.Errorf("%v: %w", p.loc, err)
+		}
+		return "", err
+	}
+	p.planning[path] = struct{}{}
+	defer delete(p.planning, path)
 
 	// Save current state of planner.
 	//
@@ -186,31 +281,42 @@ func (p *Planner) planRules(rules []*ast.Rule) (string, error) {
 	// Set the location to the rule head.
 	p.loc = rules[0].Head.Loc()
 
+	pcount := p.funcs.argVars()
+	params := make([]ir.Local, 0, pcount+len(rules[0].Head.Args))
+	for range pcount {
+		params = append(params, p.newLocal())
+	}
 	// Create function definition for rules.
 	fn := &ir.Func{
-		Name: fmt.Sprintf("g%d.%s", p.funcs.gen(), path),
-		Params: []ir.Local{
-			p.newLocal(), // input document
-			p.newLocal(), // data document
-		},
+		Name:   fmt.Sprintf("g%d.%s", p.funcs.gen(), path),
+		Params: params,
 		Return: p.newLocal(),
 		Path:   append([]string{fmt.Sprintf("g%d", p.funcs.gen())}, pathPieces...),
 	}
 
 	// Initialize parameters for functions.
-	for i := 0; i < len(rules[0].Head.Args); i++ {
+	for range len(rules[0].Head.Args) {
 		fn.Params = append(fn.Params, p.newLocal())
 	}
 
-	params := fn.Params[2:]
+	// only those added as formal parameters:
+	// f(x, y) is planned as f(data, input, x, y)
+	// pcount > 2 means there are vars passed along through with replacements by variables
+	params = fn.Params[pcount:]
 
 	// Initialize return value for partial set/object rules. Complete document
 	// rules assign directly to `fn.Return`.
-	switch rules[0].Head.DocKind() {
-	case ast.PartialObjectDoc:
-		fn.Blocks = append(fn.Blocks, p.blockWithStmt(&ir.MakeObjectStmt{Target: fn.Return}))
-	case ast.PartialSetDoc:
-		fn.Blocks = append(fn.Blocks, p.blockWithStmt(&ir.MakeSetStmt{Target: fn.Return}))
+	switch rules[0].Head.RuleKind() {
+	case ast.SingleValue:
+		if buildObject {
+			fn.Blocks = append(fn.Blocks, p.blockWithStmt(&ir.MakeObjectStmt{Target: fn.Return}))
+		}
+	case ast.MultiValue:
+		if buildObject {
+			fn.Blocks = append(fn.Blocks, p.blockWithStmt(&ir.MakeObjectStmt{Target: fn.Return}))
+		} else {
+			fn.Blocks = append(fn.Blocks, p.blockWithStmt(&ir.MakeSetStmt{Target: fn.Return}))
+		}
 	}
 
 	// For complete document rules, allocate one local variable for output
@@ -264,10 +370,11 @@ func (p *Planner) planRules(rules []*ast.Rule) (string, error) {
 
 			// Setup planner for block.
 			p.lnext = lnext
-			p.vars = newVarstack(map[ast.Var]ir.Local{
-				ast.InputRootDocument.Value.(ast.Var):   fn.Params[0],
-				ast.DefaultRootDocument.Value.(ast.Var): fn.Params[1],
-			})
+			vs := make(map[ast.Var]ir.Local, p.funcs.argVars())
+			for i, v := range p.funcs.vars() {
+				vs[v] = fn.Params[i]
+			}
+			p.vars = newVarstack(vs)
 
 			curr := &ir.Block{}
 			*blocks = append(*blocks, curr)
@@ -279,6 +386,7 @@ func (p *Planner) planRules(rules []*ast.Rule) (string, error) {
 				p.appendStmt(&ir.IsUndefinedStmt{Source: lresult})
 			} else {
 				// The first rule body resets the local, so it can be reused.
+				// TODO(sr): I don't think we need this anymore. Double-check? Perhaps multi-value rules need it.
 				p.appendStmt(&ir.ResetLocalStmt{Target: lresult})
 			}
 
@@ -287,11 +395,28 @@ func (p *Planner) planRules(rules []*ast.Rule) (string, error) {
 			err := p.planFuncParams(params, rule.Head.Args, 0, func() error {
 
 				// Run planner on the rule body.
-				err := p.planQuery(rule.Body, 0, func() error {
+				return p.planQuery(rule.Body, 0, func() error {
 
 					// Run planner on the result.
-					switch rule.Head.DocKind() {
-					case ast.CompleteDoc:
+					switch rule.Head.RuleKind() {
+					case ast.SingleValue:
+						if buildObject {
+							ref := rule.Ref()
+							return p.planTerm(rule.Head.Value, func() error {
+								value := p.ltarget
+								return p.planNestedObjects(fn.Return, ref[pieces:len(ref)-1], func(obj ir.Local) error {
+									return p.planTerm(ref[len(ref)-1], func() error {
+										key := p.ltarget
+										p.appendStmt(&ir.ObjectInsertOnceStmt{
+											Object: obj,
+											Key:    key,
+											Value:  value,
+										})
+										return nil
+									})
+								})
+							})
+						}
 						return p.planTerm(rule.Head.Value, func() error {
 							p.appendStmt(&ir.AssignVarOnceStmt{
 								Target: lresult,
@@ -299,7 +424,29 @@ func (p *Planner) planRules(rules []*ast.Rule) (string, error) {
 							})
 							return nil
 						})
-					case ast.PartialSetDoc:
+					case ast.MultiValue:
+						if buildObject {
+							ref := rule.Ref()
+							// we drop the trailing set key from the ref
+							return p.planNestedObjects(fn.Return, ref[pieces:len(ref)-1], func(obj ir.Local) error {
+								// Last term on rule ref is the key an which the set is assigned in the deepest nested object
+								return p.planTerm(ref[len(ref)-1], func() error {
+									key := p.ltarget
+									return p.planTerm(rule.Head.Key, func() error {
+										value := p.ltarget
+										factory := func(v ir.Local) ir.Stmt { return &ir.MakeSetStmt{Target: v} }
+										return p.planDotOr(obj, key, factory, func(set ir.Local) error {
+											p.appendStmt(&ir.SetAddStmt{
+												Set:   set,
+												Value: value,
+											})
+											p.appendStmt(&ir.ObjectInsertStmt{Key: key, Value: op(set), Object: obj})
+											return nil
+										})
+									})
+								})
+							})
+						}
 						return p.planTerm(rule.Head.Key, func() error {
 							p.appendStmt(&ir.SetAddStmt{
 								Set:   fn.Return,
@@ -307,29 +454,10 @@ func (p *Planner) planRules(rules []*ast.Rule) (string, error) {
 							})
 							return nil
 						})
-					case ast.PartialObjectDoc:
-						return p.planTerm(rule.Head.Key, func() error {
-							key := p.ltarget
-							return p.planTerm(rule.Head.Value, func() error {
-								value := p.ltarget
-								p.appendStmt(&ir.ObjectInsertOnceStmt{
-									Object: fn.Return,
-									Key:    key,
-									Value:  value,
-								})
-								return nil
-							})
-						})
 					default:
-						return fmt.Errorf("illegal rule kind")
+						return errors.New("illegal rule kind")
 					}
 				})
-
-				if err != nil {
-					return err
-				}
-
-				return nil
 			})
 
 			if err != nil {
@@ -338,7 +466,7 @@ func (p *Planner) planRules(rules []*ast.Rule) (string, error) {
 		}
 
 		// rule[i] and its else-rule(s), if present, are done
-		if rules[i].Head.DocKind() == ast.CompleteDoc {
+		if rules[i].Head.RuleKind() == ast.SingleValue && !buildObject {
 			end := &ir.Block{}
 			p.appendStmtToBlock(&ir.IsDefinedStmt{Source: lresult}, end)
 			p.appendStmtToBlock(
@@ -398,6 +526,62 @@ func (p *Planner) planRules(rules []*ast.Rule) (string, error) {
 	return fn.Name, nil
 }
 
+func (p *Planner) planDotOr(obj ir.Local, key ir.Operand, or stmtFactory, iter planLocalIter) error {
+	// We're constructing the following plan:
+	//
+	// | block a
+	// | | block b
+	// | | | dot &{Source:Local<obj> Key:{Value:Local<key>} Target:Local<val>}
+	// | | | break 1
+	// | | or &{Target:Local<val>}
+	// | iter &{Target:Local<val>} # may update Local<val>.
+	// | *ir.ObjectInsertStmt &{Key:{Value:Local<key>} Value:{Value:Local<val>} Object:Local<obj>}
+
+	prev := p.curr
+	dotBlock := &ir.Block{}
+	p.curr = dotBlock
+
+	val := p.newLocal()
+	p.appendStmt(&ir.DotStmt{
+		Source: op(obj),
+		Key:    key,
+		Target: val,
+	})
+	p.appendStmt(&ir.BreakStmt{Index: 1})
+
+	outerBlock := &ir.Block{
+		Stmts: []ir.Stmt{
+			&ir.BlockStmt{Blocks: []*ir.Block{dotBlock}}, // FIXME: Set Location
+			or(val),
+		},
+	}
+
+	p.curr = prev
+	p.appendStmt(&ir.BlockStmt{Blocks: []*ir.Block{outerBlock}})
+	if err := iter(val); err != nil {
+		return err
+	}
+	p.appendStmt(&ir.ObjectInsertStmt{Key: key, Value: op(val), Object: obj})
+	return nil
+}
+
+func (p *Planner) planNestedObjects(obj ir.Local, ref ast.Ref, iter planLocalIter) error {
+	if len(ref) == 0 {
+		return iter(obj)
+	}
+
+	t := ref[0]
+
+	return p.planTerm(t, func() error {
+		key := p.ltarget
+
+		factory := func(v ir.Local) ir.Stmt { return &ir.MakeObjectStmt{Target: v} }
+		return p.planDotOr(obj, key, factory, func(childObj ir.Local) error {
+			return p.planNestedObjects(childObj, ref[1:], iter)
+		})
+	})
+}
+
 func (p *Planner) planFuncParams(params []ir.Local, args ast.Args, idx int, iter planiter) error {
 	if idx >= len(args) {
 		return iter()
@@ -408,7 +592,6 @@ func (p *Planner) planFuncParams(params []ir.Local, args ast.Args, idx int, iter
 }
 
 func (p *Planner) planQueries() error {
-
 	for _, qs := range p.queries {
 
 		// Initialize the plan with a block that prepares the query result.
@@ -491,7 +674,6 @@ func (p *Planner) planQueries() error {
 }
 
 func (p *Planner) planQuery(q ast.Body, index int, iter planiter) error {
-
 	if index >= len(q) {
 		return iter()
 	}
@@ -517,11 +699,17 @@ func (p *Planner) planQuery(q ast.Body, index int, iter planiter) error {
 func (p *Planner) planExpr(e *ast.Expr, iter planiter) error {
 
 	switch {
-	case e.Negated:
-		return p.planNot(e, iter)
-
 	case len(e.With) > 0:
 		return p.planWith(e, iter)
+
+	case e.IsNegated():
+		return p.planNot(e, iter)
+
+	case e.IsAnd():
+		return p.planExprLogicalAnd(e, iter)
+
+	case e.IsOr():
+		return p.planExprLogicalOr(e, iter)
 
 	case e.IsCall():
 		return p.planExprCall(e, iter)
@@ -534,10 +722,29 @@ func (p *Planner) planExpr(e *ast.Expr, iter planiter) error {
 }
 
 func (p *Planner) planNot(e *ast.Expr, iter planiter) error {
-	not := &ir.NotStmt{
-		Block: &ir.Block{},
+	if n, ok := e.Terms.(*ast.Not); ok {
+		// We're constructing the following plan:
+		//
+		// | not
+		// | | <plan(body)>                            # assigns Local<cond> = true at each success point
+		// | | is_defined &{Source:Local<cond>}        # aborts inner block if body produced no success
+		// | iter()                                    # caller's continuation
+
+		cond := p.newLocal()
+		sub, err := p.planBodyAsScope(n.Body, cond)
+		if err != nil {
+			return err
+		}
+
+		sub.Stmts = append(sub.Stmts, &ir.IsDefinedStmt{Source: cond})
+		p.appendStmt(&ir.NotStmt{Block: sub})
+
+		return iter()
 	}
 
+	// Legacy negation
+
+	not := &ir.NotStmt{Block: &ir.Block{}}
 	prev := p.curr
 	p.curr = not.Block
 
@@ -551,6 +758,119 @@ func (p *Planner) planNot(e *ast.Expr, iter planiter) error {
 	return iter()
 }
 
+func (p *Planner) planExprLogicalAnd(e *ast.Expr, iter planiter) error {
+	// We're constructing the following plan:
+	//
+	// | reset &{Target:Local<cond>}
+	// | block lhs
+	// | | <plan(LHS body)>
+	// | | assign_var &{Target:Local<cond>}        # Local<cond> = true on success
+	// | is_defined &{Source:Local<cond>}          # aborts outer if LHS produced no success
+	// | reset &{Target:Local<cond>}               # clear before RHS
+	// | block rhs
+	// | | <plan(RHS body)>
+	// | | assign_var &{Target:Local<cond>}        # Local<cond> = true on success
+	// | is_defined &{Source:Local<cond>}          # aborts outer if RHS produced no success
+	// | iter()                                    # caller's continuation
+
+	and := e.Terms.(*ast.LogicalAnd)
+	cond := p.newLocal() // success condition
+
+	if err := planLogicalOperand(p, and.Lhs, cond); err != nil {
+		return err
+	}
+
+	if err := planLogicalOperand(p, and.Rhs, cond); err != nil {
+		return err
+	}
+
+	return iter()
+}
+
+func planLogicalOperand(p *Planner, body ast.Body, cond ir.Local) error {
+	p.appendStmt(&ir.ResetLocalStmt{Target: cond})
+
+	sub, err := p.planBodyAsScope(body, cond)
+	if err != nil {
+		return err
+	}
+
+	p.appendStmt(&ir.BlockStmt{Blocks: []*ir.Block{sub}})
+	p.appendStmt(&ir.IsDefinedStmt{Source: cond})
+
+	return nil
+}
+
+func (p *Planner) planExprLogicalOr(e *ast.Expr, iter planiter) error {
+	// We're constructing the following plan:
+	//
+	// | reset &{Target:Local<cond>}
+	// | block lhs
+	// | | <plan(LHS body)>
+	// | | assign_var &{Target:Local<cond>}      # Local<cond> = true on success
+	// | block outer
+	// | | block skip
+	// | | | is_defined &{Source:Local<cond>}    # if defined ..
+	// | | | break &{Index:1}                    # .. break past RHS
+	// | | block rhs
+	// | | | <plan(RHS body)>
+	// | | | assign_var &{Target:Local<cond>}    # Local<cond> = true on success
+	// | is_defined &{Source:Local<cond>}        # aborts outer if neither produced a success
+	// | iter()                                  # caller's continuation
+
+	or := e.Terms.(*ast.LogicalOr)
+
+	cond := p.newLocal() // success condition
+	p.appendStmt(&ir.ResetLocalStmt{Target: cond})
+
+	lhsBlock, err := p.planBodyAsScope(or.Lhs, cond)
+	if err != nil {
+		return err
+	}
+	p.appendStmt(&ir.BlockStmt{Blocks: []*ir.Block{lhsBlock}})
+
+	rhsBlock, err := p.planBodyAsScope(or.Rhs, cond)
+	if err != nil {
+		return err
+	}
+
+	// skip-rhs-if-lhs-succeeded: if cond is defined, break out past the
+	// RHS block; otherwise this inner block aborts and the outer block
+	// falls through into the RHS plan.
+	skip := &ir.Block{Stmts: []ir.Stmt{
+		&ir.IsDefinedStmt{Source: cond},
+		&ir.BreakStmt{Index: 1},
+	}}
+	outer := &ir.Block{Stmts: []ir.Stmt{
+		&ir.BlockStmt{Blocks: []*ir.Block{skip}},
+		&ir.BlockStmt{Blocks: []*ir.Block{rhsBlock}},
+	}}
+	p.appendStmt(&ir.BlockStmt{Blocks: []*ir.Block{outer}})
+
+	p.appendStmt(&ir.IsDefinedStmt{Source: cond})
+	return iter()
+}
+
+func (p *Planner) planBodyAsScope(body ast.Body, cond ir.Local) (*ir.Block, error) {
+	sub := &ir.Block{}
+	prev := p.curr
+	p.curr = sub
+	p.vars.Push(map[ast.Var]ir.Local{})
+
+	err := p.planQuery(body, 0, func() error {
+		p.appendStmt(&ir.AssignVarStmt{
+			Source: op(ir.Bool(true)),
+			Target: cond,
+		})
+		return nil
+	})
+
+	p.vars.Pop()
+	p.curr = prev
+
+	return sub, err
+}
+
 func (p *Planner) planWith(e *ast.Expr, iter planiter) error {
 
 	// Plan the values that will be applied by the `with` modifiers. All values
@@ -558,13 +878,17 @@ func (p *Planner) planWith(e *ast.Expr, iter planiter) error {
 	values := make([]*ast.Term, 0, len(e.With)) // NOTE(sr): we could be overallocating if there are builtin replacements
 	targets := make([]ast.Ref, 0, len(e.With))
 
+	vars := []ast.Var{}
 	mocks := frame{}
 
 	for _, w := range e.With {
 		v := w.Target.Value.(ast.Ref)
 
 		switch {
-		case p.isFunction(v): // nothing to do
+		case p.isFunctionOrBuiltin(v): // track var values
+			if wvar, ok := w.Value.Value.(ast.Var); ok {
+				vars = append(vars, wvar)
+			}
 
 		case ast.DefaultRootDocument.Equal(v[0]) ||
 			ast.InputRootDocument.Equal(v[0]):
@@ -621,7 +945,7 @@ func (p *Planner) planWith(e *ast.Expr, iter planiter) error {
 		// planning of this expression (transitively).
 		shadowing := p.dataRefsShadowRuletrie(dataRefs) || len(mocks) > 0
 		if shadowing {
-			p.funcs.Push(map[string]string{})
+			p.funcs.Push(map[string]string{}, vars)
 			for _, ref := range dataRefs {
 				p.rules.Push(ref)
 			}
@@ -631,8 +955,8 @@ func (p *Planner) planWith(e *ast.Expr, iter planiter) error {
 			p.mocks.PopFrame()
 			if shadowing {
 				p.funcs.Pop()
-				for i := len(dataRefs) - 1; i >= 0; i-- {
-					p.rules.Pop(dataRefs[i])
+				for _, dataRef := range slices.Backward(dataRefs) {
+					p.rules.Pop(dataRef)
 				}
 			}
 
@@ -642,7 +966,7 @@ func (p *Planner) planWith(e *ast.Expr, iter planiter) error {
 
 				p.mocks.PushFrame(mocks)
 				if shadowing {
-					p.funcs.Push(map[string]string{})
+					p.funcs.Push(map[string]string{}, vars)
 					for _, ref := range dataRefs {
 						p.rules.Push(ref)
 					}
@@ -656,8 +980,8 @@ func (p *Planner) planWith(e *ast.Expr, iter planiter) error {
 		p.mocks.PopFrame()
 		if shadowing {
 			p.funcs.Pop()
-			for i := len(dataRefs) - 1; i >= 0; i-- {
-				p.rules.Pop(dataRefs[i])
+			for _, dataRef := range slices.Backward(dataRefs) {
+				p.rules.Pop(dataRef)
 			}
 		}
 		return err
@@ -730,13 +1054,29 @@ func (p *Planner) dataRefsShadowRuletrie(refs []ast.Ref) bool {
 }
 
 func (p *Planner) planExprTerm(e *ast.Expr, iter planiter) error {
-	return p.planTerm(e.Terms.(*ast.Term), func() error {
-		p.appendStmt(&ir.NotEqualStmt{
-			A: p.ltarget,
-			B: op(ir.Bool(false)),
+	// NOTE(sr): There are only three cases to deal with when we see a naked term
+	// in a rule body:
+	//  1. it's `false` -- so we can stop, emit a break stmt
+	//  2. it's a var or a ref, like `input` or `data.foo.bar`, where we need to
+	//     check what it ends up being (at run time) to determine if it's not false
+	//  3. it's any other term -- `true`, a string, a number, whatever. We can skip
+	//     that, since it's true-ish enough for evaluating the rule body.
+	switch t := e.Terms.(*ast.Term).Value.(type) {
+	case ast.Boolean:
+		if !bool(t) { // We know this cannot hold, break unconditionally
+			p.appendStmt(&ir.BreakStmt{})
+			return iter()
+		}
+	case ast.Ref, ast.Var: // We don't know these at plan-time
+		return p.planTerm(e.Terms.(*ast.Term), func() error {
+			p.appendStmt(&ir.NotEqualStmt{
+				A: p.ltarget,
+				B: op(ir.Bool(false)),
+			})
+			return iter()
 		})
-		return iter()
-	})
+	}
+	return iter()
 }
 
 func (p *Planner) planExprEvery(e *ast.Expr, iter planiter) error {
@@ -762,6 +1102,40 @@ func (p *Planner) planExprEvery(e *ast.Expr, iter planiter) error {
 	})
 
 	err := p.planTerm(every.Domain, func() error {
+		// Assert that the domain is a collection type:
+		// block outer
+		//   block a
+		//     isArray
+		//     br 1: break outer, and continue
+		//   block b
+		//     isObject
+		//     br 1: break outer, and continue
+		//   block c
+		//     isSet
+		//     br 1: break outer, and continue
+		//   br 1: invalid domain, break every
+
+		aBlock := &ir.Block{}
+		p.appendStmtToBlock(&ir.IsArrayStmt{Source: p.ltarget}, aBlock)
+		p.appendStmtToBlock(&ir.BreakStmt{Index: 1}, aBlock)
+
+		bBlock := &ir.Block{}
+		p.appendStmtToBlock(&ir.IsObjectStmt{Source: p.ltarget}, bBlock)
+		p.appendStmtToBlock(&ir.BreakStmt{Index: 1}, bBlock)
+
+		cBlock := &ir.Block{}
+		p.appendStmtToBlock(&ir.IsSetStmt{Source: p.ltarget}, cBlock)
+		p.appendStmtToBlock(&ir.BreakStmt{Index: 1}, cBlock)
+
+		outerBlock := &ir.BlockStmt{Blocks: []*ir.Block{
+			{
+				Stmts: []ir.Stmt{
+					&ir.BlockStmt{Blocks: []*ir.Block{aBlock, bBlock, cBlock}},
+					&ir.BreakStmt{Index: 1}},
+			},
+		}}
+		p.appendStmt(outerBlock)
+
 		return p.planScan(every.Key, func(ir.Local) error {
 			p.appendStmt(&ir.ResetLocalStmt{
 				Target: cond1,
@@ -826,8 +1200,16 @@ func (p *Planner) planExprCall(e *ast.Expr, iter planiter) error {
 		op := e.Operator()
 
 		if replacement := p.mocks.Lookup(operator); replacement != nil {
-			switch r := replacement.Value.(type) {
-			case ast.Ref:
+			if _, ok := replacement.Value.(ast.Var); ok {
+				var arity int
+				if node := p.rules.Lookup(op); node != nil {
+					arity = node.Arity() // NB(sr): We don't need to plan what isn't called, only lookup arity
+				} else if bi, ok := p.decls[operator]; ok {
+					arity = bi.Decl.Arity()
+				}
+				return p.planExprCallValue(replacement, arity, operands, iter)
+			}
+			if r, ok := replacement.Value.(ast.Ref); ok {
 				if !r.HasPrefix(ast.DefaultRootRef) && !r.HasPrefix(ast.InputRootRef) {
 					// replacement is builtin
 					operator = r.String()
@@ -840,25 +1222,27 @@ func (p *Planner) planExprCall(e *ast.Expr, iter planiter) error {
 
 				// replacement is a function (rule)
 				if node := p.rules.Lookup(r); node != nil {
-					p.mocks.Push() // new scope
-					name, err = p.planRules(node.Rules())
-					if err != nil {
-						return err
+					if node.Arity() > 0 {
+						p.mocks.Push() // new scope
+						name, err = p.planRules(node.Rules())
+						if err != nil {
+							return err
+						}
+						p.mocks.Pop()
+						return p.planExprCallFunc(name, node.Arity(), void, operands, p.defaultOperands(), iter)
 					}
-					p.mocks.Pop()
-					return p.planExprCallFunc(name, node.Arity(), void, operands, p.defaultOperands(), iter)
-				}
-
-				return fmt.Errorf("illegal replacement of operator %q by %v", operator, replacement)
-
-			default: // replacement is a value
-				if bi, ok := p.decls[operator]; ok {
-					return p.planExprCallValue(replacement, len(bi.Decl.FuncArgs().Args), operands, iter)
-				}
-				if node := p.rules.Lookup(op); node != nil {
-					return p.planExprCallValue(replacement, node.Arity(), operands, iter)
+					// arity==0 => replacement is a ref to a rule to be used as value (fallthrough)
 				}
 			}
+
+			// replacement is a value, or ref
+			if bi, ok := p.decls[operator]; ok {
+				return p.planExprCallValue(replacement, bi.Decl.Arity(), operands, iter)
+			}
+			if node := p.rules.Lookup(op); node != nil {
+				return p.planExprCallValue(replacement, node.Arity(), operands, iter)
+			}
+			return fmt.Errorf("illegal replacement of operator %q by %v", operator, replacement) // should be unreachable
 		}
 
 		if node := p.rules.Lookup(op); node != nil {
@@ -870,7 +1254,7 @@ func (p *Planner) planExprCall(e *ast.Expr, iter planiter) error {
 			args = p.defaultOperands()
 		} else if decl, ok := p.decls[operator]; ok {
 			relation = decl.Relation
-			arity = len(decl.Decl.Args())
+			arity = decl.Decl.Arity()
 			void = decl.Decl.Result() == nil
 			name = operator
 			p.externs[operator] = decl
@@ -943,7 +1327,8 @@ func (p *Planner) planExprCallRelation(name string, arity int, operands []*ast.T
 
 func (p *Planner) planExprCallFunc(name string, arity int, void bool, operands []*ast.Term, args []ir.Operand, iter planiter) error {
 
-	if len(operands) == arity {
+	switch {
+	case len(operands) == arity:
 		// definition: f(x) = y { ... }
 		// call: f(x) # result not captured
 		return p.planCallArgs(operands, 0, args, func(args []ir.Operand) error {
@@ -964,23 +1349,28 @@ func (p *Planner) planExprCallFunc(name string, arity int, void bool, operands [
 
 			return iter()
 		})
-	}
 
-	// definition: f(x) = y { ... }
-	// call: f(x, 1) # caller captures result
-	return p.planCallArgs(operands[:len(operands)-1], 0, args, func(args []ir.Operand) error {
-		result := p.newLocal()
-		p.appendStmt(&ir.CallStmt{
-			Func:   name,
-			Args:   args,
-			Result: result,
+	case len(operands) == arity+1:
+		// definition: f(x) = y { ... }
+		// call: f(x, 1) # caller captures result
+		return p.planCallArgs(operands[:len(operands)-1], 0, args, func(args []ir.Operand) error {
+			result := p.newLocal()
+			p.appendStmt(&ir.CallStmt{
+				Func:   name,
+				Args:   args,
+				Result: result,
+			})
+			return p.planUnifyLocal(op(result), operands[len(operands)-1], iter)
 		})
-		return p.planUnifyLocal(op(result), operands[len(operands)-1], iter)
-	})
+
+	default:
+		return errors.New("impossible replacement, arity mismatch")
+	}
 }
 
 func (p *Planner) planExprCallValue(value *ast.Term, arity int, operands []*ast.Term, iter planiter) error {
-	if len(operands) == arity { // call: f(x) # result not captured
+	switch {
+	case len(operands) == arity: // call: f(x) # result not captured
 		return p.planCallArgs(operands, 0, nil, func([]ir.Operand) error {
 			p.ltarget = p.newOperand()
 			return p.planTerm(value, func() error {
@@ -991,15 +1381,17 @@ func (p *Planner) planExprCallValue(value *ast.Term, arity int, operands []*ast.
 				return iter()
 			})
 		})
-	}
 
-	// call: f(x, 1) # caller captures result
-	return p.planCallArgs(operands[:len(operands)-1], 0, nil, func([]ir.Operand) error {
-		p.ltarget = p.newOperand()
-		return p.planTerm(value, func() error {
-			return p.planUnifyLocal(p.ltarget, operands[len(operands)-1], iter)
+	case len(operands) == arity+1: // call: f(x, 1) # caller captures result
+		return p.planCallArgs(operands[:len(operands)-1], 0, nil, func([]ir.Operand) error {
+			p.ltarget = p.newOperand()
+			return p.planTerm(value, func() error {
+				return p.planUnifyLocal(p.ltarget, operands[len(operands)-1], iter)
+			})
 		})
-	})
+	default:
+		return errors.New("impossible replacement, arity mismatch")
+	}
 }
 
 func (p *Planner) planCallArgs(terms []*ast.Term, idx int, args []ir.Operand, iter func([]ir.Operand) error) error {
@@ -1026,6 +1418,10 @@ func (p *Planner) planUnify(a, b *ast.Term, iter planiter) error {
 		case ast.Var:
 			return p.planUnifyVar(vb, a, iter)
 		case ast.Ref:
+			return p.planTerm(b, func() error {
+				return p.planUnifyLocalArray(p.ltarget, va, iter)
+			})
+		case *ast.ArrayComprehension:
 			return p.planTerm(b, func() error {
 				return p.planUnifyLocalArray(p.ltarget, va, iter)
 			})
@@ -1058,17 +1454,44 @@ func (p *Planner) planUnifyVar(a ast.Var, b *ast.Term, iter planiter) error {
 	}
 
 	return p.planTerm(b, func() error {
-		target := p.newLocal()
-		p.vars.Put(a, target)
-		p.appendStmt(&ir.AssignVarStmt{
-			Source: p.ltarget,
-			Target: target,
-		})
+		// `a` may have become known while planning b, like in `a = input.x[a]`
+		la, ok := p.vars.GetOp(a)
+		if ok {
+			p.appendStmt(&ir.EqualStmt{
+				A: la,
+				B: p.ltarget,
+			})
+		} else {
+			target := p.newLocal()
+			p.vars.Put(a, target)
+			p.appendStmt(&ir.AssignVarStmt{
+				Source: p.ltarget,
+				Target: target,
+			})
+		}
 		return iter()
 	})
 }
 
 func (p *Planner) planUnifyLocal(a ir.Operand, b *ast.Term, iter planiter) error {
+	// special cases: when a is StringIndex or Bool, and b is a string, or a bool, we can shortcut
+	switch va := a.Value.(type) {
+	case ir.StringIndex:
+		if vb, ok := b.Value.(ast.String); ok {
+			if va != ir.StringIndex(p.getStringConst(string(vb))) {
+				p.appendStmt(&ir.BreakStmt{})
+			}
+			return iter() // Don't plan EqualStmt{A: "foo", B: "foo"}
+		}
+	case ir.Bool:
+		if vb, ok := b.Value.(ast.Boolean); ok {
+			if va != ir.Bool(vb) {
+				p.appendStmt(&ir.BreakStmt{})
+			}
+			return iter() // Don't plan EqualStmt{A: true, B: true}
+		}
+	}
+
 	switch vb := b.Value.(type) {
 	case ast.Null, ast.Boolean, ast.Number, ast.String, ast.Ref, ast.Set, *ast.SetComprehension, *ast.ArrayComprehension, *ast.ObjectComprehension:
 		return p.planTerm(b, func() error {
@@ -1280,8 +1703,11 @@ func (p *Planner) planUnifyObjectsRec(a, b ast.Object, keys []*ast.Term, index i
 }
 
 func (p *Planner) planTerm(t *ast.Term, iter planiter) error {
+	return p.planValue(t.Value, t.Loc(), iter)
+}
 
-	switch v := t.Value.(type) {
+func (p *Planner) planValue(t ast.Value, loc *ast.Location, iter planiter) error {
+	switch v := t.(type) {
 	case ast.Null:
 		return p.planNull(v, iter)
 	case ast.Boolean:
@@ -1301,20 +1727,20 @@ func (p *Planner) planTerm(t *ast.Term, iter planiter) error {
 	case ast.Set:
 		return p.planSet(v, iter)
 	case *ast.SetComprehension:
-		p.loc = t.Loc()
+		p.loc = loc
 		return p.planSetComprehension(v, iter)
 	case *ast.ArrayComprehension:
-		p.loc = t.Loc()
+		p.loc = loc
 		return p.planArrayComprehension(v, iter)
 	case *ast.ObjectComprehension:
-		p.loc = t.Loc()
+		p.loc = loc
 		return p.planObjectComprehension(v, iter)
 	default:
-		return fmt.Errorf("%v term not implemented", ast.TypeName(v))
+		return fmt.Errorf("%v term not implemented", ast.ValueName(v))
 	}
 }
 
-func (p *Planner) planNull(null ast.Null, iter planiter) error {
+func (p *Planner) planNull(_ ast.Null, iter planiter) error {
 
 	target := p.newLocal()
 
@@ -1355,9 +1781,7 @@ func (p *Planner) planString(str ast.String, iter planiter) error {
 }
 
 func (p *Planner) planVar(v ast.Var, iter planiter) error {
-	p.ltarget = op(p.vars.GetOrElse(v, func() ir.Local {
-		return p.newLocal()
-	}))
+	p.ltarget = op(p.vars.GetOrElse(v, p.newLocal))
 	return iter()
 }
 
@@ -1515,16 +1939,14 @@ func (p *Planner) planComprehension(body ast.Body, closureIter planiter, target 
 	// below.
 	p.vars.Push(map[ast.Var]ir.Local{})
 	prev := p.curr
-	p.curr = &ir.Block{}
+	block := &ir.Block{}
+	p.curr = block
 	ploc := p.loc
 
-	if err := p.planQuery(body, 0, func() error {
-		return closureIter()
-	}); err != nil {
+	if err := p.planQuery(body, 0, closureIter); err != nil {
 		return err
 	}
 
-	block := p.curr
 	p.curr = prev
 	p.loc = ploc
 	p.vars.Pop()
@@ -1543,10 +1965,10 @@ func (p *Planner) planRef(ref ast.Ref, iter planiter) error {
 
 	head, ok := ref[0].Value.(ast.Var)
 	if !ok {
-		return fmt.Errorf("illegal ref: non-var head")
+		return errors.New("illegal ref: non-var head")
 	}
 
-	if head.Compare(ast.DefaultRootDocument.Value) == 0 {
+	if head.Equal(ast.DefaultRootDocument.Value) {
 		virtual := p.rules.Get(ref[0].Value)
 		base := &baseptr{local: p.vars.GetOrEmpty(ast.DefaultRootDocument.Value.(ast.Var))}
 		return p.planRefData(virtual, base, ref, 1, iter)
@@ -1560,7 +1982,7 @@ func (p *Planner) planRef(ref ast.Ref, iter planiter) error {
 
 	p.ltarget, ok = p.vars.GetOp(head)
 	if !ok {
-		return fmt.Errorf("illegal ref: unsafe head")
+		return errors.New("illegal ref: unsafe head")
 	}
 
 	return p.planRefRec(ref, 1, iter)
@@ -1687,11 +2109,12 @@ func (p *Planner) planRefData(virtual *ruletrie, base *baseptr, ref ast.Ref, ind
 					}},
 				}}
 				p.curr = outerBlock
-				return p.planRefRec(ref, index+1, func() error { // rest of the ref
-					p.curr = prev
-					p.appendStmt(&ir.BlockStmt{Blocks: []*ir.Block{outerBlock}})
-					return iter()
-				})
+				if err := p.planRefRec(ref, index+1, iter); err != nil { // rest of the ref
+					return err
+				}
+				p.curr = prev
+				p.appendStmt(&ir.BlockStmt{Blocks: []*ir.Block{outerBlock}})
+				return nil
 			})
 		}
 	}
@@ -1701,12 +2124,13 @@ func (p *Planner) planRefData(virtual *ruletrie, base *baseptr, ref ast.Ref, ind
 	if ref[index].IsGround() {
 
 		var vchild *ruletrie
+		var rules []*ast.Rule
 
 		if virtual != nil {
-			vchild = virtual.Get(ref[index].Value)
-		}
 
-		rules := vchild.Rules()
+			vchild = virtual.Get(ref[index].Value)
+			rules = vchild.Rules() // hit or miss
+		}
 
 		if len(rules) > 0 {
 			p.ltarget = p.newOperand()
@@ -1715,19 +2139,21 @@ func (p *Planner) planRefData(virtual *ruletrie, base *baseptr, ref ast.Ref, ind
 			if err != nil {
 				return err
 			}
-
-			p.appendStmt(&ir.CallStmt{
+			call := ir.CallStmt{
 				Func:   funcName,
-				Args:   p.defaultOperands(),
+				Args:   make([]ir.Operand, 0, p.funcs.argVars()),
 				Result: p.ltarget.Value.(ir.Local),
-			})
+			}
+			for _, v := range p.funcs.vars() {
+				call.Args = append(call.Args, p.vars.GetOpOrEmpty(v))
+			}
+			p.appendStmt(&call)
 
 			return p.planRefRec(ref, index+1, iter)
 		}
 
 		bchild := *base
 		bchild.path = append(bchild.path, ref[index])
-
 		return p.planRefData(vchild, &bchild, ref, index+1, iter)
 	}
 
@@ -1836,36 +2262,19 @@ func (p *Planner) planRefDataExtent(virtual *ruletrie, base *baseptr, iter plani
 			Target: vtarget,
 		})
 
+		anyKeyNonGround := false
 		for _, key := range virtual.Children() {
-			child := virtual.Get(key)
-
-			// Skip functions.
-			if child.Arity() > 0 {
-				continue
+			if !key.IsGround() {
+				anyKeyNonGround = true
+				break
 			}
-
-			lkey := ir.StringIndex(p.getStringConst(string(key.(ast.String))))
-
-			rules := child.Rules()
-
-			// Build object hierarchy depth-first.
-			if len(rules) == 0 {
-				err := p.planRefDataExtent(child, nil, func() error {
-					p.appendStmt(&ir.ObjectInsertStmt{
-						Object: vtarget,
-						Key:    op(lkey),
-						Value:  p.ltarget,
-					})
-					return nil
-				})
-				if err != nil {
-					return err
-				}
-				continue
+		}
+		if anyKeyNonGround {
+			rules := make([]*ast.Rule, 0, len(virtual.Children()))
+			for _, key := range virtual.Children() {
+				// TODO(sr): skip functions
+				rules = append(rules, virtual.Get(key).Rules()...)
 			}
-
-			// Generate virtual document for leaf.
-			lvalue := p.newLocal()
 
 			funcName, err := p.planRules(rules)
 			if err != nil {
@@ -1877,14 +2286,61 @@ func (p *Planner) planRefDataExtent(virtual *ruletrie, base *baseptr, iter plani
 			p.appendStmtToBlock(&ir.CallStmt{
 				Func:   funcName,
 				Args:   p.defaultOperands(),
-				Result: lvalue,
-			}, b)
-			p.appendStmtToBlock(&ir.ObjectInsertStmt{
-				Object: vtarget,
-				Key:    op(lkey),
-				Value:  op(lvalue),
+				Result: vtarget,
 			}, b)
 			p.appendStmt(&ir.BlockStmt{Blocks: []*ir.Block{b}})
+		} else {
+			for _, key := range virtual.Children() {
+				child := virtual.Get(key)
+
+				// Skip functions.
+				if child.Arity() > 0 {
+					continue
+				}
+
+				rules := child.Rules()
+				err := p.planValue(key, nil, func() error {
+					lkey := p.ltarget
+
+					// Build object hierarchy depth-first.
+					if len(rules) == 0 {
+						return p.planRefDataExtent(child, nil, func() error {
+							p.appendStmt(&ir.ObjectInsertStmt{
+								Object: vtarget,
+								Key:    lkey,
+								Value:  p.ltarget,
+							})
+							return nil
+						})
+					}
+
+					// Generate virtual document for leaf.
+					lvalue := p.newLocal()
+
+					funcName, err := p.planRules(rules)
+					if err != nil {
+						return err
+					}
+
+					// Add leaf to object if defined.
+					b := &ir.Block{}
+					p.appendStmtToBlock(&ir.CallStmt{
+						Func:   funcName,
+						Args:   p.defaultOperands(),
+						Result: lvalue,
+					}, b)
+					p.appendStmtToBlock(&ir.ObjectInsertStmt{
+						Object: vtarget,
+						Key:    lkey,
+						Value:  op(lvalue),
+					}, b)
+					p.appendStmt(&ir.BlockStmt{Blocks: []*ir.Block{b}})
+					return nil
+				})
+				if err != nil {
+					return err
+				}
+			}
 		}
 
 		// At this point vtarget refers to the full extent of the virtual
@@ -2041,19 +2497,16 @@ func (p *Planner) planTermSliceRec(terms []*ast.Term, locals []ir.Operand, index
 	})
 }
 
-func (p *Planner) planExterns() error {
-
+func (p *Planner) planExterns() {
 	p.policy.Static.BuiltinFuncs = make([]*ir.BuiltinFunc, 0, len(p.externs))
 
 	for name, decl := range p.externs {
 		p.policy.Static.BuiltinFuncs = append(p.policy.Static.BuiltinFuncs, &ir.BuiltinFunc{Name: name, Decl: decl.Decl})
 	}
 
-	sort.Slice(p.policy.Static.BuiltinFuncs, func(i, j int) bool {
-		return p.policy.Static.BuiltinFuncs[i].Name < p.policy.Static.BuiltinFuncs[j].Name
+	slices.SortFunc(p.policy.Static.BuiltinFuncs, func(a, b *ir.BuiltinFunc) int {
+		return strings.Compare(a.Name, b.Name)
 	})
-
-	return nil
 }
 
 func (p *Planner) getStringConst(s string) int {
@@ -2080,6 +2533,18 @@ func (p *Planner) getFileConst(s string) int {
 	return index
 }
 
+// newLocation builds a fresh *ir.Location from an ast.Location. It lives on
+// Planner because it needs p.getFileConst to resolve the file constant index.
+func (p *Planner) newLocation(loc *location.Location) *ir.Location {
+	str := loc.File
+	if str == "" {
+		str = `<query>`
+	}
+	l := &ir.Location{}
+	l.SetLocation(p.getFileConst(str), loc.Row, loc.Col, str, loc.Text)
+	return l
+}
+
 func (p *Planner) appendStmt(s ir.Stmt) {
 	p.appendStmtToBlock(s, p.curr)
 }
@@ -2090,7 +2555,7 @@ func (p *Planner) appendStmtToBlock(s ir.Stmt, b *ir.Block) {
 		if str == "" {
 			str = `<query>`
 		}
-		s.SetLocation(p.getFileConst(str), p.loc.Row, p.loc.Col, str, string(p.loc.Text))
+		s.SetLocation(p.getFileConst(str), p.loc.Row, p.loc.Col, str, p.loc.Text)
 	}
 	b.Stmts = append(b.Stmts, s)
 }
@@ -2127,25 +2592,26 @@ func rewrittenVar(vars map[ast.Var]ast.Var, k ast.Var) ast.Var {
 	return rw
 }
 
+func dont() ([][]*ast.Rule, []ir.Operand, int, bool) {
+	return nil, nil, 0, false
+}
+
 // optimizeLookup returns a set of rulesets and required statements planning
 // the locals (strings) needed with the used local variables, and the index
 // into ref's parth that is still to be planned; if the passed ref's vars
 // allow for optimization using CallDynamicStmt.
 //
 // It's possible if all of these conditions hold:
-// - all vars in ref have been seen
-// - all ground terms (strings) match some child key on their respective
-//   layer of the ruletrie
-// - there are no child trees left (only rulesets) if we're done checking
-//   ref
+//   - all vars in ref have been seen
+//   - all ground terms (strings) match some child key on their respective
+//     layer of the ruletrie
+//   - there are no child trees left (only rulesets) if we're done checking
+//     ref
 //
 // The last condition is necessary because we don't deal with _which key a
 // var actually matched_ -- so we don't know which subtree to evaluate
 // with the results.
 func (p *Planner) optimizeLookup(t *ruletrie, ref ast.Ref) ([][]*ast.Rule, []ir.Operand, int, bool) {
-	dont := func() ([][]*ast.Rule, []ir.Operand, int, bool) {
-		return nil, nil, 0, false
-	}
 	if t == nil {
 		p.debugf("no optimization of %s: trie is nil", ref)
 		return dont()
@@ -2156,6 +2622,7 @@ func (p *Planner) optimizeLookup(t *ruletrie, ref ast.Ref) ([][]*ast.Rule, []ir.
 	var index int
 
 	// ref[0] is data, ignore
+outer:
 	for i := 1; i < len(ref); i++ {
 		index = i
 		r := ref[i]
@@ -2172,6 +2639,10 @@ func (p *Planner) optimizeLookup(t *ruletrie, ref ast.Ref) ([][]*ast.Rule, []ir.
 			opt = true
 			// take all children, they might match
 			for _, node := range nodes {
+				if nr := node.Rules(); len(nr) > 0 {
+					p.debugf("no optimization of %s: node with rules (%v)", ref, refsOfRules(nr))
+					return dont()
+				}
 				for _, child := range node.Children() {
 					if node := node.Get(child); node != nil {
 						nextNodes = append(nextNodes, node)
@@ -2179,8 +2650,12 @@ func (p *Planner) optimizeLookup(t *ruletrie, ref ast.Ref) ([][]*ast.Rule, []ir.
 				}
 			}
 		case ast.String:
-			// take matching children
+			// take all children that either match or have a var key // TODO(sr): Where's the code for the second part, having a var key?
 			for _, node := range nodes {
+				if nr := node.Rules(); len(nr) > 0 {
+					p.debugf("no optimization of %s: node with rules (%v)", ref, refsOfRules(nr))
+					return dont()
+				}
 				if node := node.Get(r); node != nil {
 					nextNodes = append(nextNodes, node)
 				}
@@ -2192,14 +2667,53 @@ func (p *Planner) optimizeLookup(t *ruletrie, ref ast.Ref) ([][]*ast.Rule, []ir.
 
 		nodes = nextNodes
 
-		// if all nodes have 0 children, abort ref check and optimize
-		all := true
+		// if all nodes have rules() > 0, abort ref check and optimize
+		// NOTE(sr): for a.b[c] = ... and a.b.d = ..., we stop at a.b, as its rules()
+		// will collect the children rules
+		// We keep the "all nodes have 0 children" check since it's cheaper and might
+		// let us break, too.
+		all := 0
 		for _, node := range nodes {
-			all = all && len(node.Children()) == 0
+			if i < len(ref)-1 {
+				// Look ahead one term to only count those children relevant to your planned ref.
+				switch ref[i+1].Value.(type) {
+				case ast.Var:
+					all += node.ChildrenCount()
+				default:
+					if relChildren := node.Get(ref[i+1].Value); relChildren != nil {
+						all++
+					}
+				}
+			}
 		}
-		if all {
-			p.debugf("ref %s: all nodes have 0 children, break", ref[0:index+1])
+		if all == 0 {
+			p.debugf("ref %s: all nodes have 0 relevant children, break", ref[0:index+1])
 			break
+		}
+
+		// NOTE(sr): we only need this check for the penultimate part:
+		// When planning the ref data.pkg.a[input.x][input.y],
+		// We want to capture this situation:
+		//   a.b[c] := "x" if c := "c"
+		//   a.b.d := "y"
+		//
+		// Not this:
+		//   a.b[c] := "x" if c := "c"
+		//   a.d := "y"
+		// since the length doesn't add up. Even if input.x was "d", the second
+		// rule (a.d) wouldn't contribute anything to the result, since we cannot
+		// "dot it".
+		if index == len(ref)-2 {
+			for _, node := range nodes {
+				anyNonGround := false
+				for _, r := range node.Rules() {
+					anyNonGround = anyNonGround || !r.Ref().IsGround()
+				}
+				if anyNonGround {
+					p.debugf("ref %s: at least one node has 1+ non-ground ref rules, break", ref[0:index+1])
+					break outer
+				}
+			}
 		}
 	}
 
@@ -2215,7 +2729,7 @@ func (p *Planner) optimizeLookup(t *ruletrie, ref ast.Ref) ([][]*ast.Rule, []ir.
 	for _, node := range nodes {
 		// we're done with ref, check if there's only ruleset leaves; collect rules
 		if index == len(ref)-1 {
-			if len(node.Children()) > 0 {
+			if len(node.Rules()) == 0 && node.ChildrenCount() > 0 {
 				p.debugf("no optimization of %s: unbalanced ruletrie", ref)
 				return dont()
 			}
@@ -2266,19 +2780,30 @@ func (p *Planner) unseenVars(t *ast.Term) bool {
 }
 
 func (p *Planner) defaultOperands() []ir.Operand {
-	return []ir.Operand{
-		p.vars.GetOpOrEmpty(ast.InputRootDocument.Value.(ast.Var)),
-		p.vars.GetOpOrEmpty(ast.DefaultRootDocument.Value.(ast.Var)),
+	pcount := p.funcs.argVars()
+	operands := make([]ir.Operand, pcount)
+	for i, v := range p.funcs.vars() {
+		operands[i] = p.vars.GetOpOrEmpty(v)
 	}
+	return operands
 }
 
-func (p *Planner) isFunction(r ast.Ref) bool {
+func (p *Planner) isFunctionOrBuiltin(r ast.Ref) bool {
 	if node := p.rules.Lookup(r); node != nil {
 		return node.Arity() > 0
 	}
-	return false
+	_, ok := p.decls[r.String()]
+	return ok
 }
 
 func op(v ir.Val) ir.Operand {
 	return ir.Operand{Value: v}
+}
+
+func refsOfRules(rs []*ast.Rule) []string {
+	refs := make([]string, len(rs))
+	for i := range rs {
+		refs[i] = rs[i].Head.Ref().String()
+	}
+	return refs
 }

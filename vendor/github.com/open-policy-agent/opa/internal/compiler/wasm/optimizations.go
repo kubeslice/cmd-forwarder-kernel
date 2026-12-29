@@ -113,10 +113,7 @@ func unquote(s string) (string, error) {
 }
 
 func (c *Compiler) removeUnusedCode() error {
-	cgCSV, err := opa.CallGraphCSV()
-	if err != nil {
-		return fmt.Errorf("csv unpack: %w", err)
-	}
+	cgCSV := opa.CallGraphCSV()
 	r := csv.NewReader(bytes.NewReader(cgCSV))
 	r.LazyQuotes = true
 	cg, err := r.ReadAll()
@@ -136,7 +133,7 @@ func (c *Compiler) removeUnusedCode() error {
 		}
 		caller, ok := c.funcs[callerName]
 		if !ok {
-			return fmt.Errorf("caller not found: %s (%s)", cg[i][0], callerName)
+			continue // without a caller, it should get removed anyways (right?)
 		}
 		callee, ok := c.funcs[calleeName]
 		if !ok {

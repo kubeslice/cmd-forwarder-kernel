@@ -6,12 +6,16 @@ package bundle
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 
-	"github.com/open-policy-agent/opa/ast"
-	"github.com/open-policy-agent/opa/bundle"
-	"github.com/open-policy-agent/opa/resolver/wasm"
-	"github.com/open-policy-agent/opa/storage"
+	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/bundle"
+	"github.com/open-policy-agent/opa/v1/resolver/wasm"
+	"github.com/open-policy-agent/opa/v1/storage"
 )
 
 // LoadWasmResolversFromStore will lookup all Wasm modules from the store along with the
@@ -68,13 +72,13 @@ func LoadWasmResolversFromStore(ctx context.Context, store storage.Store, txn st
 	var resolvers []*wasm.Resolver
 	if len(resolversToLoad) > 0 {
 		// Get a full snapshot of the current data (including any from "outside" the bundles)
-		data, err := store.Read(ctx, txn, storage.Path{})
+		data, err := store.Read(ctx, txn, storage.RootPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize wasm runtime: %s", err)
 		}
 
 		for _, wmf := range resolversToLoad {
-			resolver, err := wasm.New(wmf.Entrypoints, wmf.Raw, data)
+			resolver, err := wasm.NewWithContext(ctx, wmf.Entrypoints, wmf.Raw, data)
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize wasm module for entrypoints '%s': %s", wmf.Entrypoints, err)
 			}
@@ -82,4 +86,69 @@ func LoadWasmResolversFromStore(ctx context.Context, store storage.Store, txn st
 		}
 	}
 	return resolvers, nil
+}
+
+// LoadBundleFromDisk loads a previously persisted activated bundle from disk
+//
+// Deprecated: Use LoadBundleFromDiskForRegoVersion, which supports the legacy manifest placement of downloaded bundles.
+func LoadBundleFromDisk(path, name string, bvc *bundle.VerificationConfig) (*bundle.Bundle, error) {
+	return LoadBundleFromDiskForRegoVersion(ast.RegoV0, path, name, bvc, nil)
+}
+
+// LoadBundleFromDiskForRegoVersion loads a persisted bundle. A non-nil
+// legacyWarn accepts the legacy manifest placement of downloaded bundles.
+func LoadBundleFromDiskForRegoVersion(regoVersion ast.RegoVersion, path, name string, bvc *bundle.VerificationConfig, legacyWarn func(string, ...any)) (*bundle.Bundle, error) {
+	bundlePath := filepath.Join(path, name, "bundle.tar.gz")
+
+	_, err := os.Stat(bundlePath)
+	if err == nil {
+		f, err := os.Open(bundlePath)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+
+		r := bundle.NewCustomReader(bundle.NewTarballLoaderWithBaseURL(f, "")).
+			WithRegoVersion(regoVersion)
+
+		if bvc != nil {
+			r = r.WithBundleVerificationConfig(bvc)
+		}
+		if legacyWarn != nil {
+			r = r.WithLegacyManifestPlacement(legacyWarn)
+		}
+
+		b, err := r.Read()
+		if err != nil {
+			return nil, err
+		}
+		return &b, nil
+	} else if os.IsNotExist(err) {
+		return nil, nil
+	}
+
+	return nil, err
+}
+
+// SaveBundleToDisk saves the given raw bytes representing the bundle's content to disk
+func SaveBundleToDisk(path string, raw io.Reader) (string, error) {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		err = os.MkdirAll(path, os.ModePerm)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	if raw == nil {
+		return "", errors.New("no raw bundle bytes to persist to disk")
+	}
+
+	dest, err := os.CreateTemp(path, ".bundle.tar.gz.*.tmp")
+	if err != nil {
+		return "", err
+	}
+	defer dest.Close()
+
+	_, err = io.Copy(dest, raw)
+	return dest.Name(), err
 }
