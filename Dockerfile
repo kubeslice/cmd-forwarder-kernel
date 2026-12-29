@@ -1,7 +1,9 @@
-FROM golang:1.26.12 as go
+FROM --platform=$BUILDPLATFORM golang:1.26.12 as go
+ARG TARGETOS=linux
+ARG TARGETARCH
+ENV GOOS=${TARGETOS} GOARCH=${TARGETARCH}
 ENV GO111MODULE=on
 ENV CGO_ENABLED=0
-ENV GOBIN=/bin
 #ADD https://github.com/spiffe/spire/releases/download/v1.2.2/spire-1.2.2-linux-x86_64-glibc.tar.gz .
 #RUN tar xzvf spire-1.2.2-linux-x86_64-glibc.tar.gz -C /bin --strip=2 spire-1.2.2/bin/spire-server spire-1.2.2/bin/spire-agent
 
